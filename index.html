@@ -1,0 +1,866 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI-Powered Assessment & PDF Generator</title>
+    
+    <!-- Scripts -->
+    <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <script src="https://unpkg.com/lucide-react@latest"></script>
+    <!-- Framer Motion UMD is tricky, using a simpler approach or CDN that works well with React global -->
+    <script src="https://unpkg.com/framer-motion@10.16.4/dist/framer-motion.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
+    
+    <!-- Google GenAI SDK via ESM -->
+    <script type="importmap">
+    {
+      "imports": {
+        "@google/genai": "https://esm.run/@google/genai"
+      }
+    }
+    </script>
+
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
+        
+        body {
+            font-family: 'Inter', sans-serif;
+        }
+
+        @media print {
+            body * {
+                visibility: hidden;
+            }
+            #pdf-content, #pdf-content * {
+                visibility: visible;
+            }
+            #pdf-content {
+                position: absolute;
+                left: 0;
+                top: 0;
+                width: 100%;
+                margin: 0;
+                padding: 0;
+                box-shadow: none;
+                border: none;
+            }
+            #preview-modal-container {
+                position: static !important;
+                display: block !important;
+                overflow: visible !important;
+                background: white !important;
+                max-height: none !important;
+                width: 100% !important;
+                max-width: none !important;
+                box-shadow: none !important;
+                border: none !important;
+            }
+            #modal-scroll-container {
+                overflow: visible !important;
+                height: auto !important;
+                padding: 0 !important;
+            }
+            .fixed, .border-t, button, .no-print {
+                display: none !important;
+            }
+            * {
+                -webkit-print-color-adjust: exact !important;
+                print-color-adjust: exact !important;
+            }
+        }
+
+        /* Custom Scrollbar */
+        ::-webkit-scrollbar {
+            width: 8px;
+        }
+        ::-webkit-scrollbar-track {
+            background: #f1f1f1;
+        }
+        ::-webkit-scrollbar-thumb {
+            background: #cbd5e1;
+            border-radius: 4px;
+        }
+        ::-webkit-scrollbar-thumb:hover {
+            background: #94a3b8;
+        }
+    </style>
+
+    <script>
+        tailwind.config = {
+            theme: {
+                extend: {
+                    fontFamily: {
+                        sans: ['Inter', 'sans-serif'],
+                    },
+                }
+            }
+        }
+    </script>
+</head>
+<body class="bg-slate-50 text-slate-900">
+    <div id="root"></div>
+
+    <script type="text/babel" data-type="module">
+        import { GoogleGenAI } from "@google/genai";
+        const { useState, useMemo, useEffect, useRef } = React;
+        const { motion, AnimatePresence } = window.Motion;
+        
+        // Lucide icons from LucideReact global
+        const { 
+            Info, BookOpen, Layers, MessageSquare, CheckCircle, Sparkles, 
+            FileText, ChevronRight, User, Trash2, CheckSquare, Square, 
+            X, Download, CheckCircle2, Printer, Settings, AlertCircle
+        } = LucideReact;
+
+        // --- Constants & Data ---
+        const CRITERIA = [
+          {
+            id: "research-design",
+            title: "Research Design",
+            description: "Assesses the extent to which the student effectively communicates the methodology (purpose and practice) used to address the research question.",
+            levels: ["0", "1", "2", "3", "4", "5", "6"],
+            groups: [
+              {
+                name: "Research Question",
+                clarification: "A research question with context should contain reference to the dependent and independent variables or two correlated variables, include a concise description of the system in which the research question is embedded, and include background theory of direct relevance.",
+                items: [
+                  "0: The report does not reach a standard described by the descriptors below.",
+                  "1-2: The research question is stated without context.",
+                  "3-4: The research question is outlined within a broad context.",
+                  "5-6: The research question is described within a specific and appropriate context."
+                ]
+              },
+              {
+                name: "Methodological Considerations",
+                clarification: "Methodological considerations include: \n• the selection of the methods for measuring the dependent and independent variables \n• the selection of the databases or model and the sampling of data \n• the decisions regarding the scope, quantity and quality of measurements (e.g. the range, interval or frequency of the independent variable, repetition and precision of measurements) \n• the identification of control variables and the choice of method of their control \n• the recognition of any safety, ethical or environmental issues that needed to be taken into account.",
+                items: [
+                  "0: The report does not reach a standard described by the descriptors below.",
+                  "1-2: Methodological considerations associated with collecting data relevant to the research question are stated.",
+                  "3-4: Methodological considerations associated with collecting relevant and sufficient data to answer the research question are described.",
+                  "5-6: Methodological considerations associated with collecting relevant and sufficient data to answer the research question are explained."
+                ]
+              },
+              {
+                name: "Description of Data Collection",
+                clarification: "The description of the methodology refers to presenting sufficiently detailed information (such as specific materials used and precise procedural steps) while avoiding unnecessary or repetitive information, so that the reader may readily understand how the methodology was implemented and could in principle repeat the investigation.",
+                items: [
+                  "0: The report does not reach a standard described by the descriptors below.",
+                  "1-2: The description of the methodology for collecting or selecting data lacks the detail to allow for the investigation to be reproduced.",
+                  "3-4: The description of the methodology for collecting or selecting data allows for the investigation to be reproduced with few ambiguities or omissions.",
+                  "5-6: The description of the methodology for collecting or selecting data allows for the investigation to be reproduced."
+                ]
+              }
+            ]
+          },
+          {
+            id: "data-analysis",
+            title: "Data Analysis",
+            description: "Assesses the extent to which the student provides evidence of recording, processing, and presenting data relevant to the research question.",
+            levels: ["0", "1", "2", "3", "4", "5", "6"],
+            groups: [
+              {
+                name: "Clarity and precision of data",
+                clarification: "Data refers to quantitative data or a combination of both quantitative and qualitative data. Communication: \n• Clear communication means that the method of processing can be understood easily. \n• Precise communication refers to following conventions correctly, such as those relating to the annotation of graphs and tables or the use of units, decimal places and significant figures.",
+                items: [
+                  "0: The report does not reach a standard described by the descriptors below.",
+                  "1-2: The recording and processing of the data is communicated but is neither clear nor precise.",
+                  "3-4: The communication of the recording and processing of the data is either clear or precise.",
+                  "5-6: The communication of the recording and processing of the data is both clear and precise."
+                ]
+              },
+              {
+                name: "Uncertainties",
+                clarification: "Consideration of uncertainties is subject specific and further guidance is given in the Biology teacher support material. Major omissions, inaccuracies or inconsistencies impede the possibility of drawing a valid conclusion that addresses the research question. Significant omissions, inaccuracies or inconsistencies allow the possibility of drawing a conclusion that addresses the research question but with some limit to its validity or detail.",
+                items: [
+                  "0: The report does not reach a standard described by the descriptors below.",
+                  "1-2: The recording and processing of data shows limited evidence of the consideration of uncertainties.",
+                  "3-4: The recording and processing of data shows evidence of a consideration of uncertainties but with some significant omissions or inaccuracies.",
+                  "5-6: The recording and processing of data shows evidence of an appropriate consideration of uncertainties."
+                ]
+              },
+              {
+                name: "Data processing",
+                items: [
+                  "0: The report does not reach a standard described by the descriptors below.",
+                  "1-2: Some processing of data relevant to addressing the research question is carried out but with major omissions, inaccuracies or inconsistencies.",
+                  "3-4: The processing of data relevant to addressing the research question is carried out but with some significant omissions, inaccuracies or inconsistencies.",
+                  "5-6: The processing of data relevant to addressing the research question is carried out appropriately and accurately."
+                ]
+              }
+            ]
+          },
+          {
+            id: "conclusion",
+            title: "Conclusion",
+            description: "Assesses the extent to which the student successfully answers their research question with regard to their analysis and the accepted scientific context.",
+            levels: ["0", "1", "2", "3", "4", "5", "6"],
+            groups: [
+              {
+                name: "Conclusion and analysis support",
+                clarification: "A conclusion that is fully consistent requires the interpretation of processed data including associated uncertainties.",
+                items: [
+                  "0: The report does not reach a standard described by the descriptors below.",
+                  "1-2: A conclusion is stated that is relevant to the research question but is not supported by the analysis presented.",
+                  "3-4: A conclusion is described that is relevant to the research question but is not fully consistent with the analysis presented.",
+                  "5-6: A conclusion is justified that is relevant to the research question and fully consistent with the analysis presented."
+                ]
+              },
+              {
+                name: "Comparison with scientific context",
+                clarification: "Scientific context refers to information that could come from published material (paper or online), published values, course notes, textbooks or other outside sources. The citation of published materials must be sufficiently detailed to allow these sources to be traceable.",
+                items: [
+                  "0: The report does not reach a standard described by the descriptors below.",
+                  "1-2: The conclusion makes superficial comparison to the accepted scientific context.",
+                  "3-4: A conclusion is described that makes some relevant comparison to the accepted scientific context.",
+                  "5-6: A conclusion is justified through relevant comparison to the accepted scientific context."
+                ]
+              }
+            ]
+          },
+          {
+            id: "evaluation",
+            title: "Evaluation",
+            description: "Assesses the extent to which the student provides evidence of evaluation of the investigation methodology and has suggested improvements.",
+            levels: ["0", "1", "2", "3", "4", "5", "6"],
+            groups: [
+              {
+                name: "Methodological weaknesses or limitations",
+                clarification: "Weaknesses could relate to issues regarding the control of variables, the precision of measurement or the variation in the data. Limitations could refer to how the conclusion is limited in scope by the range of the data collected, the confines of the system or the applicability of assumptions made.",
+                items: [
+                  "0: The report does not reach a standard described by the descriptors below.",
+                  "1-2: The report states generic methodological weaknesses or limitations.",
+                  "3-4: The report describes specific methodological weaknesses or limitations.",
+                  "5-6: The report explains the relative impact of specific methodological weaknesses or limitations."
+                ]
+              },
+              {
+                name: "Improvements",
+                clarification: "Generic is general to many methodologies and not specifically relevant to the methodology of the investigation being evaluated. Methodological refers to the overall approach to the investigation of the research question as well as procedural steps.",
+                items: [
+                  "0: The report does not reach a standard described by the descriptors below.",
+                  "1-2: Realistic improvements to the investigation are stated.",
+                  "3-4: Realistic improvements to the investigation that are relevant to the identified weaknesses or limitations, are described.",
+                  "5-6: Realistic improvements to the investigation, that are relevant to the identified weaknesses or limitations, are explained."
+                ]
+              }
+            ]
+          }
+        ];
+
+        // --- Helper Functions ---
+        function cn(...inputs) {
+            return inputs.filter(Boolean).join(' ');
+        }
+
+        // --- Components ---
+
+        function PreviewModal({ isOpen, onClose, assessment, onDownload, onPrint, studentName, isDownloading }) {
+          if (!isOpen) return null;
+
+          return (
+            <AnimatePresence>
+              <motion.div
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm"
+              >
+                <motion.div
+                  id="preview-modal-container"
+                  initial={{ scale: 0.9, opacity: 0 }}
+                  animate={{ scale: 1, opacity: 1 }}
+                  exit={{ scale: 0.9, opacity: 0 }}
+                  className="relative flex h-full max-h-[90vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl bg-white shadow-2xl"
+                >
+                  <div className="flex items-center justify-between border-b px-6 py-4">
+                    <div className="flex items-center gap-2">
+                      <FileText className="h-5 w-5 text-blue-600" />
+                      <h2 className="text-xl font-semibold text-gray-800">Assessment Preview</h2>
+                    </div>
+                    <button onClick={onClose} className="rounded-full p-2 hover:bg-gray-100 transition-colors">
+                      <X className="h-5 w-5 text-gray-500" />
+                    </button>
+                  </div>
+
+                  <div id="modal-scroll-container" className="flex-1 overflow-y-auto bg-gray-50 p-8">
+                    <div id="pdf-content" className="mx-auto max-w-[210mm] bg-white p-12 shadow-sm ring-1 ring-gray-200">
+                      <div className="mb-8 border-b-2 border-blue-600 pb-6">
+                        <h1 className="text-3xl font-bold text-gray-900">Student Assessment Report</h1>
+                        <div className="mt-4 grid grid-cols-2 gap-4 text-sm text-gray-600">
+                          <p><span className="font-semibold">Student Code:</span> {studentName || "Not specified"}</p>
+                          <p><span className="font-semibold">Date:</span> {new Date().toLocaleDateString()}</p>
+                        </div>
+                        <div className="mt-2 text-sm text-gray-600">
+                          <p className="text-lg font-bold text-blue-800">
+                            Total Score: {Object.values(assessment).reduce((acc, curr) => acc + (parseInt(curr.selectedLevel) || 0), 0)} / 24
+                          </p>
+                        </div>
+                      </div>
+
+                      {CRITERIA.map((criterion) => {
+                        const data = assessment[criterion.id];
+                        if (!data) return null;
+
+                        return (
+                          <div key={criterion.id} className="mb-8 break-inside-avoid">
+                            <h3 className="mb-2 text-lg font-bold text-blue-700">{criterion.title}</h3>
+                            <div className="mb-3 flex items-center gap-2">
+                              <span className="rounded bg-blue-50 px-2 py-1 text-xs font-semibold text-blue-700 uppercase tracking-wider">
+                                Marks: {data.selectedLevel || "Not assessed"} / 6
+                              </span>
+                            </div>
+                            
+                            {data.selectedIndicators.length > 0 && (
+                              <div className="mb-3">
+                                <p className="mb-1 text-xs font-bold text-gray-500 uppercase">Key Indicators:</p>
+                                <div className="space-y-3">
+                                  {criterion.groups.map((group) => {
+                                    const selectedInGroup = group.items.filter(item => 
+                                      data.selectedIndicators.some(sel => sel === `${group.name}|${item}` || sel.startsWith(`${group.name}|${item}|`))
+                                    );
+                                    if (selectedInGroup.length === 0) return null;
+                                    return (
+                                      <div key={group.name}>
+                                        <p className="text-[10px] font-bold text-blue-600/60 uppercase tracking-tight">{group.name}</p>
+                                        <ul className="list-inside list-disc space-y-0.5 text-sm text-gray-700">
+                                          {selectedInGroup.map((ind, i) => {
+                                            const selectedScore = data.selectedIndicators.find(sel => sel.startsWith(`${group.name}|${ind}|`))?.split('|')[2];
+                                            const rangeMatch = ind.match(/^(\d)-(\d):/);
+                                            const zeroMatch = ind.match(/^0:/);
+                                            
+                                            let displayInd = ind;
+                                            if (selectedScore && rangeMatch) {
+                                              displayInd = `(Mark ${selectedScore}) ${ind.substring(rangeMatch[0].length).trim()}`;
+                                            } else if (zeroMatch) {
+                                              displayInd = `(Mark 0) ${ind.substring(2).trim()}`;
+                                            }
+                                            
+                                            return (
+                                              <li key={i}>{displayInd}</li>
+                                            );
+                                          })}
+                                        </ul>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            )}
+
+                            {data.comment && (
+                              <div className="rounded-lg bg-gray-50 p-4 italic text-gray-800 border-l-4 border-gray-200">
+                                <p className="text-sm leading-relaxed whitespace-pre-wrap">"{data.comment}"</p>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+
+                      <div className="mt-12 border-t pt-6 text-center text-xs text-gray-400">
+                        <p>generated by Assessment Tool</p>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-end gap-4 border-t px-6 py-4 bg-white">
+                    <button onClick={onClose} className="rounded-lg px-4 py-2 text-sm font-medium text-gray-600 hover:bg-gray-100 transition-colors">
+                      Back to Edit
+                    </button>
+                    <button onClick={onPrint} className="flex items-center gap-2 rounded-lg border border-gray-200 bg-white px-4 py-2 text-sm font-semibold text-gray-700 hover:bg-gray-50 transition-all active:scale-95">
+                      <Printer className="h-4 w-4" />
+                      Print / Save as PDF
+                    </button>
+                    <button
+                      onClick={onDownload}
+                      disabled={isDownloading}
+                      className={cn(
+                        "flex items-center gap-2 rounded-lg px-6 py-2 text-sm font-semibold text-white shadow-lg transition-all active:scale-95",
+                        isDownloading ? "bg-blue-400 cursor-not-allowed" : "bg-blue-600 hover:bg-blue-700"
+                      )}
+                    >
+                      {isDownloading ? "Generating..." : "Download PDF"}
+                    </button>
+                  </div>
+                </motion.div>
+              </motion.div>
+            </AnimatePresence>
+          );
+        }
+
+        function App() {
+          const [activeTab, setActiveTab] = useState('intro');
+          const [studentCode, setStudentCode] = useState('');
+          const [isDownloading, setIsDownloading] = useState(false);
+          const [assessment, setAssessment] = useState({});
+          const [isPreviewOpen, setIsPreviewOpen] = useState(false);
+          const [isRevising, setIsRevising] = useState(null);
+          const [apiKey, setApiKey] = useState(localStorage.getItem('gemini_api_key') || '');
+          const [showApiKeyInput, setShowApiKeyInput] = useState(false);
+
+          const tabs = useMemo(() => [
+            { id: 'intro', label: 'Introduction', icon: Info },
+            ...CRITERIA.map((c, i) => ({ id: `criterion-${i}`, label: c.title, icon: BookOpen })),
+          ], []);
+
+          const handleLevelChange = (criterionId, level) => {
+            setAssessment(prev => ({
+              ...prev,
+              [criterionId]: {
+                ...prev[criterionId],
+                selectedLevel: level,
+                selectedIndicators: prev[criterionId]?.selectedIndicators || [],
+                comment: prev[criterionId]?.comment || ''
+              }
+            }));
+          };
+
+          const toggleIndicator = (criterionId, groupName, indicator, score) => {
+            setAssessment(prev => {
+              const current = prev[criterionId] || { selectedLevel: '', selectedIndicators: [], comment: '' };
+              const baseKey = `${groupName}|${indicator}`;
+              const indicatorKey = score ? `${baseKey}|${score}` : baseKey;
+              
+              let indicators = [...current.selectedIndicators];
+              
+              if (score) {
+                const alreadyHasThisScore = indicators.includes(indicatorKey);
+                indicators = indicators.filter(i => !i.startsWith(`${baseKey}|`));
+                if (!alreadyHasThisScore) {
+                  indicators.push(indicatorKey);
+                }
+              } else {
+                indicators = indicators.includes(baseKey)
+                  ? indicators.filter(i => i !== baseKey)
+                  : [...indicators, baseKey];
+              }
+              
+              return {
+                ...prev,
+                [criterionId]: { ...current, selectedIndicators: indicators }
+              };
+            });
+          };
+
+          const handleCommentChange = (criterionId, comment) => {
+            setAssessment(prev => ({
+              ...prev,
+              [criterionId]: {
+                ...prev[criterionId],
+                comment,
+                selectedLevel: prev[criterionId]?.selectedLevel || '',
+                selectedIndicators: prev[criterionId]?.selectedIndicators || []
+              }
+            }));
+          };
+
+          const handleAIRevision = async (criterionId) => {
+            const currentComment = assessment[criterionId]?.comment;
+            if (!currentComment || !apiKey) {
+                if (!apiKey) setShowApiKeyInput(true);
+                return;
+            }
+
+            setIsRevising(criterionId);
+            try {
+              const ai = new GoogleGenAI({ apiKey });
+              const response = await ai.models.generateContent({
+                model: "gemini-3-flash-preview",
+                contents: `Revise the following teacher comment for a student assessment. 
+                Correct any English errors, make the tone professional and precise, and ensure it is constructive. 
+                Keep the original meaning but improve the flow and clarity. 
+                Return ONLY the revised text.
+
+                Comment: "${currentComment}"`,
+              });
+              const revised = response.text || currentComment;
+              handleCommentChange(criterionId, revised);
+            } catch (error) {
+              console.error("AI Revision failed:", error);
+              alert("AI Revision failed. Please check your API key.");
+            } finally {
+              setIsRevising(null);
+            }
+          };
+
+          const generatePDF = async () => {
+            const element = document.getElementById('pdf-content');
+            if (!element) return;
+            if (isDownloading) return;
+
+            setIsDownloading(true);
+            try {
+              await new Promise(resolve => setTimeout(resolve, 500));
+              const canvas = await html2canvas(element, { scale: 2, useCORS: true });
+              const imgData = canvas.toDataURL('image/jpeg', 0.95);
+              const { jsPDF } = window.jspdf;
+              const pdf = new jsPDF('p', 'mm', 'a4');
+              const pdfWidth = pdf.internal.pageSize.getWidth();
+              const imgProps = pdf.getImageProperties(imgData);
+              const imgHeight = (imgProps.height * pdfWidth) / imgProps.width;
+              pdf.addImage(imgData, 'JPEG', 0, 0, pdfWidth, imgHeight);
+              pdf.save(`Assessment_${studentCode || 'Report'}.pdf`);
+            } catch (e) {
+              console.error('PDF generation failed', e);
+            } finally {
+              setIsDownloading(false);
+            }
+          };
+
+          const handlePrint = () => {
+            window.print();
+          };
+
+          const handleSaveApiKey = (e) => {
+            e.preventDefault();
+            localStorage.setItem('gemini_api_key', apiKey);
+            setShowApiKeyInput(false);
+          };
+
+          return (
+            <div className="min-h-screen flex flex-col">
+              {/* Top Navigation */}
+              <header className="bg-white border-b sticky top-0 z-30 no-print">
+                <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+                  <div className="flex justify-between h-16 items-center">
+                    <div className="flex items-center gap-2">
+                      <div className="bg-blue-600 p-2 rounded-lg">
+                        <Sparkles className="h-5 w-5 text-white" />
+                      </div>
+                      <h1 className="text-xl font-bold text-slate-800 hidden sm:block">Assessment Tool</h1>
+                    </div>
+
+                    <div className="flex items-center gap-4">
+                      <div className="relative">
+                        <User className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+                        <input
+                          type="text"
+                          placeholder="Student Code/Name"
+                          value={studentCode}
+                          onChange={(e) => setStudentCode(e.target.value)}
+                          className="pl-9 pr-4 py-2 bg-slate-50 border border-slate-200 rounded-lg text-sm focus:ring-2 focus:ring-blue-500 focus:border-transparent outline-none transition-all w-40 sm:w-64"
+                        />
+                      </div>
+                      <button
+                        onClick={() => setIsPreviewOpen(true)}
+                        className="flex items-center gap-2 bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-lg text-sm font-semibold shadow-md transition-all active:scale-95"
+                      >
+                        <FileText className="h-4 w-4" />
+                        <span className="hidden sm:inline">Preview Report</span>
+                      </button>
+                      <button 
+                        onClick={() => setShowApiKeyInput(true)}
+                        className="p-2 text-slate-400 hover:text-blue-600 transition-colors"
+                        title="Settings"
+                      >
+                        <Settings className="h-5 w-5" />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </header>
+
+              {/* API Key Modal */}
+              <AnimatePresence>
+                {showApiKeyInput && (
+                  <motion.div 
+                    initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
+                    className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm"
+                  >
+                    <motion.div 
+                      initial={{ scale: 0.9 }} animate={{ scale: 1 }} exit={{ scale: 0.9 }}
+                      className="bg-white rounded-xl p-6 w-full max-w-md shadow-2xl"
+                    >
+                      <h2 className="text-xl font-bold mb-4 flex items-center gap-2">
+                        <Settings className="h-5 w-5 text-blue-600" />
+                        Settings
+                      </h2>
+                      <form onSubmit={handleSaveApiKey}>
+                        <label className="block text-sm font-medium text-slate-700 mb-1">Gemini API Key</label>
+                        <input 
+                          type="password" 
+                          value={apiKey} 
+                          onChange={(e) => setApiKey(e.target.value)}
+                          placeholder="Enter your API key..."
+                          className="w-full p-2 border rounded-lg mb-4 outline-none focus:ring-2 focus:ring-blue-500"
+                        />
+                        <p className="text-xs text-slate-500 mb-6 flex items-start gap-1">
+                          <AlertCircle className="h-3 w-3 mt-0.5 shrink-0" />
+                          Your API key is stored locally in your browser.
+                        </p>
+                        <div className="flex justify-end gap-3">
+                          <button type="button" onClick={() => setShowApiKeyInput(false)} className="px-4 py-2 text-sm text-slate-600 hover:bg-slate-100 rounded-lg">Cancel</button>
+                          <button type="submit" className="px-4 py-2 text-sm bg-blue-600 text-white rounded-lg hover:bg-blue-700">Save Key</button>
+                        </div>
+                      </form>
+                    </motion.div>
+                  </motion.div>
+                )}
+              </AnimatePresence>
+
+              <main className="flex-1 max-w-7xl mx-auto w-full px-4 sm:px-6 lg:px-8 py-8 no-print">
+                <div className="flex flex-col lg:flex-row gap-8">
+                  {/* Sidebar Tabs */}
+                  <aside className="lg:w-64 shrink-0">
+                    <nav className="space-y-1">
+                      {tabs.map((tab) => {
+                        const Icon = tab.icon;
+                        const isActive = activeTab === tab.id;
+                        return (
+                          <button
+                            key={tab.id}
+                            onClick={() => setActiveTab(tab.id)}
+                            className={cn(
+                              "w-full flex items-center gap-3 px-4 py-3 rounded-xl text-sm font-medium transition-all group",
+                              isActive 
+                                ? "bg-blue-50 text-blue-700 shadow-sm ring-1 ring-blue-200" 
+                                : "text-slate-600 hover:bg-white hover:text-blue-600 hover:shadow-sm"
+                            )}
+                          >
+                            <Icon className={cn("h-5 w-5", isActive ? "text-blue-600" : "text-slate-400 group-hover:text-blue-500")} />
+                            {tab.label}
+                          </button>
+                        );
+                      })}
+                    </nav>
+                  </aside>
+
+                  {/* Content Area */}
+                  <div className="flex-1 bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden">
+                    <AnimatePresence mode="wait">
+                      {activeTab === 'intro' ? (
+                        <motion.div
+                          key="intro"
+                          initial={{ opacity: 0, y: 10 }}
+                          animate={{ opacity: 1, y: 0 }}
+                          exit={{ opacity: 0, y: -10 }}
+                          className="p-8 sm:p-12"
+                        >
+                          <div className="max-w-2xl">
+                            <div className="inline-flex items-center gap-2 px-3 py-1 bg-blue-50 text-blue-700 rounded-full text-xs font-bold uppercase tracking-wider mb-6">
+                              <Sparkles className="h-3 w-3" />
+                              Welcome
+                            </div>
+                            <h2 className="text-3xl font-bold text-slate-900 mb-4">Professional Assessment Tool</h2>
+                            <p className="text-slate-600 text-lg leading-relaxed mb-8">
+                              Streamline your assessment process with our AI-enhanced criteria-based tool. 
+                              Select levels, choose specific indicators, and generate professional PDF reports in seconds.
+                            </p>
+                            
+                            <div className="grid sm:grid-cols-2 gap-6 mb-10">
+                              <div className="flex gap-4">
+                                <div className="h-10 w-10 rounded-lg bg-blue-100 flex items-center justify-center shrink-0">
+                                  <Layers className="h-5 w-5 text-blue-600" />
+                                </div>
+                                <div>
+                                  <h4 className="font-semibold text-slate-900">Criteria Based</h4>
+                                  <p className="text-sm text-slate-500">Built-in IB-style criteria for precise assessment.</p>
+                                </div>
+                              </div>
+                              <div className="flex gap-4">
+                                <div className="h-10 w-10 rounded-lg bg-purple-100 flex items-center justify-center shrink-0">
+                                  <Sparkles className="h-5 w-5 text-purple-600" />
+                                </div>
+                                <div>
+                                  <h4 className="font-semibold text-slate-900">AI Revision</h4>
+                                  <p className="text-sm text-slate-500">Refine your comments using Gemini AI.</p>
+                                </div>
+                              </div>
+                            </div>
+
+                            <button
+                              onClick={() => setActiveTab('criterion-0')}
+                              className="flex items-center gap-2 bg-slate-900 hover:bg-slate-800 text-white px-8 py-3 rounded-xl font-semibold transition-all group"
+                            >
+                              Start Assessment
+                              <ChevronRight className="h-4 w-4 group-hover:translate-x-1 transition-transform" />
+                            </button>
+                          </div>
+                        </motion.div>
+                      ) : (
+                        <motion.div
+                          key={activeTab}
+                          initial={{ opacity: 0, x: 20 }}
+                          animate={{ opacity: 1, x: 0 }}
+                          exit={{ opacity: 0, x: -20 }}
+                          className="p-6 sm:p-8"
+                        >
+                          {(() => {
+                            const index = parseInt(activeTab.split('-')[1]);
+                            const criterion = CRITERIA[index];
+                            const state = assessment[criterion.id] || { selectedLevel: '', selectedIndicators: [], comment: '' };
+
+                            return (
+                              <div className="space-y-8">
+                                <div>
+                                  <h2 className="text-2xl font-bold text-slate-900 mb-2">{criterion.title}</h2>
+                                  <p className="text-slate-500 text-sm">{criterion.description}</p>
+                                </div>
+
+                                {/* Level Selection */}
+                                <div className="space-y-3">
+                                  <h3 className="text-sm font-bold text-slate-400 uppercase tracking-wider">Achievement Level</h3>
+                                  <div className="flex flex-wrap gap-2">
+                                    {criterion.levels.map((level) => (
+                                      <button
+                                        key={level}
+                                        onClick={() => handleLevelChange(criterion.id, level)}
+                                        className={cn(
+                                          "h-12 w-12 rounded-xl flex items-center justify-center text-lg font-bold transition-all border-2",
+                                          state.selectedLevel === level
+                                            ? "bg-blue-600 border-blue-600 text-white shadow-lg scale-110"
+                                            : "bg-white border-slate-100 text-slate-400 hover:border-blue-200 hover:text-blue-500"
+                                        )}
+                                      >
+                                        {level}
+                                      </button>
+                                    ))}
+                                  </div>
+                                </div>
+
+                                {/* Indicators */}
+                                <div className="space-y-6">
+                                  <h3 className="text-sm font-bold text-slate-400 uppercase tracking-wider">Indicators</h3>
+                                  {criterion.groups.map((group) => (
+                                    <div key={group.name} className="space-y-3">
+                                      <div className="flex items-center gap-2 group">
+                                        <h4 className="font-semibold text-slate-800">{group.name}</h4>
+                                        {group.clarification && (
+                                          <div className="relative">
+                                            <Info className="h-4 w-4 text-slate-300 cursor-help" />
+                                            <div className="absolute left-0 bottom-full mb-2 w-72 p-3 bg-slate-900 text-white text-xs rounded-lg opacity-0 group-hover:opacity-100 pointer-events-none transition-opacity z-10 shadow-xl whitespace-pre-wrap">
+                                              {group.clarification}
+                                            </div>
+                                          </div>
+                                        )}
+                                      </div>
+                                      <div className="grid gap-2">
+                                        {group.items.map((item) => {
+                                          const rangeMatch = item.match(/^(\d)-(\d):/);
+                                          const zeroMatch = item.match(/^0:/);
+                                          const isRange = !!rangeMatch;
+                                          const isZero = !!zeroMatch;
+                                          
+                                          const baseKey = `${group.name}|${item}`;
+                                          const isSelected = state.selectedIndicators.some(i => i.startsWith(baseKey));
+
+                                          return (
+                                            <div key={item} className={cn(
+                                              "p-3 rounded-xl border transition-all",
+                                              isSelected ? "bg-blue-50/50 border-blue-200" : "bg-slate-50 border-slate-100"
+                                            )}>
+                                              <div className="flex items-start gap-3">
+                                                <button
+                                                  onClick={() => !isRange && toggleIndicator(criterion.id, group.name, item)}
+                                                  className={cn(
+                                                    "mt-0.5 shrink-0 transition-colors",
+                                                    isSelected ? "text-blue-600" : "text-slate-300"
+                                                  )}
+                                                >
+                                                  {isSelected ? <CheckSquare className="h-5 w-5" /> : <Square className="h-5 w-5" />}
+                                                </button>
+                                                <div className="flex-1">
+                                                  <p className="text-sm text-slate-700 leading-relaxed">{item}</p>
+                                                  
+                                                  {isRange && (
+                                                    <div className="mt-3 flex gap-2">
+                                                      {Array.from({ length: parseInt(rangeMatch[2]) - parseInt(rangeMatch[1]) + 1 }, (_, i) => {
+                                                        const score = (parseInt(rangeMatch[1]) + i).toString();
+                                                        const indicatorKey = `${baseKey}|${score}`;
+                                                        const isScoreSelected = state.selectedIndicators.includes(indicatorKey);
+                                                        return (
+                                                          <button
+                                                            key={score}
+                                                            onClick={() => toggleIndicator(criterion.id, group.name, item, score)}
+                                                            className={cn(
+                                                              "px-3 py-1 rounded-lg text-xs font-bold transition-all border",
+                                                              isScoreSelected
+                                                                ? "bg-blue-600 border-blue-600 text-white"
+                                                                : "bg-white border-slate-200 text-slate-500 hover:border-blue-300"
+                                                            )}
+                                                          >
+                                                            Mark {score}
+                                                          </button>
+                                                        );
+                                                      })}
+                                                    </div>
+                                                  )}
+                                                </div>
+                                              </div>
+                                            </div>
+                                          );
+                                        })}
+                                      </div>
+                                    </div>
+                                  ))}
+                                </div>
+
+                                {/* Comments */}
+                                <div className="space-y-3">
+                                  <div className="flex items-center justify-between">
+                                    <h3 className="text-sm font-bold text-slate-400 uppercase tracking-wider">Teacher Comments</h3>
+                                    <button
+                                      onClick={() => handleAIRevision(criterion.id)}
+                                      disabled={isRevising === criterion.id || !state.comment.trim()}
+                                      className={cn(
+                                        "flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-bold transition-all",
+                                        isRevising === criterion.id
+                                          ? "bg-purple-100 text-purple-600"
+                                          : "bg-purple-50 text-purple-700 hover:bg-purple-100 disabled:opacity-50 disabled:cursor-not-allowed"
+                                      )}
+                                    >
+                                      {isRevising === criterion.id ? (
+                                        <>
+                                          <motion.div animate={{ rotate: 360 }} transition={{ repeat: Infinity, duration: 1, ease: "linear" }}>
+                                            <Sparkles className="h-3 w-3" />
+                                          </motion.div>
+                                          Revising...
+                                        </>
+                                      ) : (
+                                        <>
+                                          <Sparkles className="h-3 w-3" />
+                                          Revise with AI
+                                        </>
+                                      )}
+                                    </button>
+                                  </div>
+                                  <textarea
+                                    value={state.comment}
+                                    onChange={(e) => handleCommentChange(criterion.id, e.target.value)}
+                                    placeholder="Add your qualitative feedback here..."
+                                    className="w-full h-32 p-4 bg-slate-50 border border-slate-100 rounded-2xl text-sm focus:ring-2 focus:ring-blue-500 focus:border-transparent outline-none transition-all resize-none"
+                                  />
+                                </div>
+                              </div>
+                            );
+                          })()}
+                        </motion.div>
+                      )}
+                    </AnimatePresence>
+                  </div>
+                </div>
+              </main>
+
+              <PreviewModal
+                isOpen={isPreviewOpen}
+                onClose={() => setIsPreviewOpen(false)}
+                assessment={assessment}
+                onDownload={generatePDF}
+                onPrint={handlePrint}
+                studentName={studentCode}
+                isDownloading={isDownloading}
+              />
+            </div>
+          );
+        }
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
